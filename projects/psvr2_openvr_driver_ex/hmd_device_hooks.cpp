@@ -9,9 +9,11 @@
 #include "hook_lib.h"
 #include "vr_settings.h"
 #include "util.h"
+#include "gaze_filter.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace psvr2_toolkit {
   void* (*CaesarManager__getInstance)();
@@ -128,23 +130,93 @@ namespace psvr2_toolkit {
       Hmd2GazeState* pGazeState = reinterpret_cast<Hmd2GazeState*>(pData);
       vr::VREyeTrackingData_t eyeTrackingData {};
 
+      // Field mapping, checked against the newer, fully decoded struct in the experimental branch:
+      //   timestamp21 | unk22 << 32               = wearable timestamp (int64, us)
+      //   unk16                                   = user calibration id
+      //   combined.timestamp | combined.unk06<<32 = foveated timestamp (int64, us)
+      //   combined.unk07 (bits)                   = foveated frame counter
+      //   combined.combinedGazeDirNormal          = foveated combined gaze direction
+      const int64_t wearableUs = static_cast<int64_t>((static_cast<uint64_t>(pGazeState->unk22) << 32) | pGazeState->timestamp21);
+      const int64_t foveatedUs =
+          static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(pGazeState->combined.unk06)) << 32) | pGazeState->combined.timestamp);
+      uint32_t foveatedFrame;
+      memcpy(&foveatedFrame, &pGazeState->combined.unk07, sizeof(foveatedFrame));
+
+      // Settings are re-read about once per second.
+      struct GazeSettings {
+        int source = SETTING_GAZE_SOURCE_DEFAULT_VALUE;
+        bool filter = SETTING_GAZE_FILTER_DEFAULT_VALUE;
+        float minCutoff = SETTING_GAZE_FILTER_MIN_CUTOFF_DEFAULT_VALUE;
+        float beta = SETTING_GAZE_FILTER_BETA_DEFAULT_VALUE;
+        float derivCutoff = SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE;
+        bool statsLog = SETTING_GAZE_STATS_LOG_DEFAULT_VALUE;
+      };
+      static GazeSettings settings;
+      static int64_t lastSettingsReadUs = INT64_MIN;
+      static OneEuroGazeFilter filter;
+      static GazeStats stats;
+      static uint32_t lastCalibrationId = 0xFFFFFFFF;
+
+      if (lastSettingsReadUs == INT64_MIN || wearableUs - lastSettingsReadUs > 1000000 || wearableUs < lastSettingsReadUs) {
+        GazeSettings previous = settings;
+        settings.source = VRSettings::GetInt32(STEAMVR_SETTINGS_GAZE_SOURCE, SETTING_GAZE_SOURCE_DEFAULT_VALUE);
+        settings.filter = VRSettings::GetBool(STEAMVR_SETTINGS_GAZE_FILTER, SETTING_GAZE_FILTER_DEFAULT_VALUE);
+        settings.minCutoff = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_FILTER_MIN_CUTOFF, SETTING_GAZE_FILTER_MIN_CUTOFF_DEFAULT_VALUE);
+        settings.beta = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_FILTER_BETA, SETTING_GAZE_FILTER_BETA_DEFAULT_VALUE);
+        settings.derivCutoff = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_FILTER_DERIV_CUTOFF, SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE);
+        settings.statsLog = VRSettings::GetBool(STEAMVR_SETTINGS_GAZE_STATS_LOG, SETTING_GAZE_STATS_LOG_DEFAULT_VALUE);
+        if (previous.source != settings.source || previous.filter != settings.filter) {
+          filter.Reset();
+        }
+        lastSettingsReadUs = wearableUs;
+      }
+
+      if (pGazeState->unk16 != lastCalibrationId) {
+        lastCalibrationId = pGazeState->unk16;
+        Util::DriverLog("[GazeStats] user calibration id is now {}", lastCalibrationId);
+      }
+
+      const auto& wd = pGazeState->combined.gazeDirNorm;
+      const auto& fd = pGazeState->combined.combinedGazeDirNormal;
+      const GazeVec3 wearableDir { wd.x, wd.y, wd.z };
+      const GazeVec3 foveatedDir { fd.x, fd.y, fd.z };
+
+      const bool useFoveated = settings.source == 1;
       bool valid = pGazeState->combined.isGazeDirValid;
+      if (useFoveated) {
+        valid = valid && GazeIsUnit(foveatedDir);
+      }
+
+      GazeVec3 outDir = useFoveated ? foveatedDir : wearableDir;
+      if (valid && settings.filter) {
+        const double sampleSec = static_cast<double>(useFoveated ? foveatedUs : wearableUs) / 1e6;
+        outDir = filter.Filter(outDir, sampleSec, settings.minCutoff, settings.beta, settings.derivCutoff);
+      }
+
+      if (valid && settings.statsLog && GazeIsUnit(wearableDir) && GazeIsUnit(foveatedDir)) {
+        char line[512];
+        if (stats.Add(static_cast<double>(wearableUs) / 1e6, wearableDir, foveatedDir, outDir, foveatedFrame, 2.0, line, sizeof(line))) {
+          vr::VRDriverLog()->Log(line);
+        }
+      }
 
       eyeTrackingData.bActive = valid;
       eyeTrackingData.bTracked = valid;
       eyeTrackingData.bValid = valid;
 
       auto& origin = pGazeState->combined.gazeOriginMm;
-      auto& direction = pGazeState->combined.gazeDirNorm;
 
       eyeTrackingData.vGazeOrigin = vr::HmdVector3_t { -origin.x / 1000.0f, origin.y / 1000.0f, -origin.z / 1000.0f };
-      eyeTrackingData.vGazeTarget = vr::HmdVector3_t { -direction.x, direction.y, -direction.z };
+      eyeTrackingData.vGazeTarget =
+          vr::HmdVector3_t { static_cast<float>(-outDir.x), static_cast<float>(outDir.y), static_cast<float>(-outDir.z) };
 
       int64_t hmdToHostOffset;
 
       CaesarManager__getIMUTimestampOffset(CaesarManager__getInstance(), &hmdToHostOffset);
 
-      double timeOffset = ((static_cast<int64_t>(pGazeState->combined.timestamp) + hmdToHostOffset) - GetHostTimestamp()) / 1e6;
+      // Use the full 64-bit wearable timestamp (as the experimental branch does) instead of
+      // the low 32 bits of the foveated timestamp, which wrap around.
+      double timeOffset = ((wearableUs + hmdToHostOffset) - GetHostTimestamp()) / 1e6;
 
       (vr::VRDriverInput())->UpdateEyeTrackingComponent(eyeTrackingComponent, &eyeTrackingData, timeOffset);
 

@@ -5,10 +5,73 @@
 #include "eyelid_estimator.h"
 #include "hmd2_gaze.h"
 #include "ipc_server.h"
+#include "vr_settings.h"
+#include "util.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
 
 #include <winusb.h>
+
+namespace {
+
+// Sends <SteamVR user config dir>/gaze_calibration_blob.bin to the headset's gaze
+// interface (bulk OUT pipe 0x05), mirroring CaesarUsbThreadGaze::OnConnected in the
+// experimental branch. The blob is written by the experimental toolkit's UnitySetup.
+void UploadGazeCalibrationBlob(WINUSB_INTERFACE_HANDLE hInterface) {
+  using psvr2_toolkit::Util;
+
+  vr::ETrackedPropertyError err;
+  vr::PropertyContainerHandle_t container = vr::VRDriverHandle();
+  uint32_t propSize = vr::VRProperties()->GetStringProperty(container, vr::Prop_UserConfigPath_String, nullptr, 0, &err);
+  if (propSize == 0) {
+    Util::DriverLog("[GazeCalib] could not get SteamVR user config path");
+    return;
+  }
+
+  std::string configPath(propSize - 1, '\0');
+  vr::VRProperties()->GetStringProperty(container, vr::Prop_UserConfigPath_String, configPath.data(), propSize, &err);
+  if (err != vr::TrackedProp_Success) {
+    Util::DriverLog("[GazeCalib] could not get SteamVR user config path");
+    return;
+  }
+
+  std::filesystem::path filePath = std::filesystem::path(configPath) / "gaze_calibration_blob.bin";
+  std::ifstream inFile(filePath, std::ios::binary | std::ios::ate);
+  if (!inFile.is_open()) {
+    Util::DriverLog("[GazeCalib] no calibration blob at {}", filePath.string());
+    return;
+  }
+
+  std::streamsize size = inFile.tellg();
+  inFile.seekg(0, std::ios::beg);
+  if (size <= 0) {
+    Util::DriverLog("[GazeCalib] calibration blob is empty");
+    return;
+  }
+
+  std::vector<char> buffer(static_cast<size_t>(size));
+  if (!inFile.read(buffer.data(), size)) {
+    Util::DriverLog("[GazeCalib] failed to read calibration blob");
+    return;
+  }
+
+  ULONG timeoutMs = 1000;
+  WinUsb_SetPipePolicy(hInterface, 0x05, PIPE_TRANSFER_TIMEOUT, sizeof(timeoutMs), &timeoutMs);
+
+  ULONG written = 0;
+  BOOL ok = WinUsb_WritePipe(hInterface, 0x05, reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(buffer.size()), &written, nullptr);
+  if (ok) {
+    Util::DriverLog("[GazeCalib] uploaded calibration blob ({} of {} bytes)", static_cast<unsigned long>(written), buffer.size());
+  } else {
+    Util::DriverLog("[GazeCalib] WinUsb_WritePipe failed, error {}", static_cast<unsigned long>(GetLastError()));
+  }
+}
+
+} // namespace
 
 #define GAZE_MAGIC_0 0x47
 #define GAZE_MAGIC_1_CAL 0x43
@@ -132,6 +195,19 @@ int CaesarUsbThreadGaze::poll() {
   int result = CaesarUsbThread__read(this, 0x85, buffer, sizeof(buffer));
   if (result < 0) {
     return -1;
+  }
+
+  // Once per USB connection (a new interface handle means the headset reconnected),
+  // push the calibration blob, if any.
+  static void *s_calibratedHandle = nullptr;
+  if (*(int *)((__int64)(this) + 0x28) == 2) {
+    WINUSB_INTERFACE_HANDLE hInterface = *(WINUSB_INTERFACE_HANDLE *)((__int64)(this) + 0x48);
+    if (hInterface && hInterface != s_calibratedHandle) {
+      s_calibratedHandle = hInterface;
+      if (psvr2_toolkit::VRSettings::GetBool(STEAMVR_SETTINGS_GAZE_UPLOAD_CALIBRATION_BLOB, SETTING_GAZE_UPLOAD_CALIBRATION_BLOB_DEFAULT_VALUE)) {
+        UploadGazeCalibrationBlob(hInterface);
+      }
+    }
   }
 
   if (buffer[0] == GAZE_MAGIC_0 && buffer[1] == GAZE_MAGIC_1_STATE) {

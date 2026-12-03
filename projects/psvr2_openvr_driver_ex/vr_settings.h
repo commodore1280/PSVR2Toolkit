@@ -20,6 +20,26 @@
 #define SETTING_DISABLE_SENSE_DEFAULT_VALUE false
 #define SETTING_DISABLE_GAZE_DEFAULT_VALUE false
 
+// Gaze experiments (see gaze_filter.h).
+// gazeSource: 0 = wearable combined gaze (original behaviour), 1 = headset "foveated" gaze.
+#define STEAMVR_SETTINGS_GAZE_SOURCE "gazeSource"
+#define STEAMVR_SETTINGS_GAZE_FILTER "gazeFilter"
+#define STEAMVR_SETTINGS_GAZE_FILTER_MIN_CUTOFF "gazeFilterMinCutoff"
+#define STEAMVR_SETTINGS_GAZE_FILTER_BETA "gazeFilterBeta"
+#define STEAMVR_SETTINGS_GAZE_FILTER_DERIV_CUTOFF "gazeFilterDerivCutoff"
+#define STEAMVR_SETTINGS_GAZE_STATS_LOG "gazeStatsLog"
+// Upload <SteamVR config dir>/gaze_calibration_blob.bin (made by the experimental
+// toolkit's UnitySetup) to the headset, the same way the experimental driver does.
+#define STEAMVR_SETTINGS_GAZE_UPLOAD_CALIBRATION_BLOB "gazeUploadCalibrationBlob"
+
+#define SETTING_GAZE_SOURCE_DEFAULT_VALUE 0
+#define SETTING_GAZE_FILTER_DEFAULT_VALUE false
+#define SETTING_GAZE_FILTER_MIN_CUTOFF_DEFAULT_VALUE 1.0f
+#define SETTING_GAZE_FILTER_BETA_DEFAULT_VALUE 3.0f
+#define SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE 1.0f
+#define SETTING_GAZE_STATS_LOG_DEFAULT_VALUE false
+#define SETTING_GAZE_UPLOAD_CALIBRATION_BLOB_DEFAULT_VALUE true
+
 namespace psvr2_toolkit {
 
   class VRSettings {
@@ -36,6 +56,15 @@ namespace psvr2_toolkit {
     static int GetInt32(const char *pchSettingsKey, int defaultValue) {
       vr::EVRSettingsError error;
       int value = vr::VRSettings()->GetInt32(STEAMVR_SETTINGS_SECTION_PLAYSTATION_VR2_EX, pchSettingsKey, &error);
+      if (error != vr::EVRSettingsError::VRSettingsError_None) {
+        value = defaultValue;
+      }
+      return value;
+    }
+
+    static float GetFloat(const char *pchSettingsKey, float defaultValue) {
+      vr::EVRSettingsError error;
+      float value = vr::VRSettings()->GetFloat(STEAMVR_SETTINGS_SECTION_PLAYSTATION_VR2_EX, pchSettingsKey, &error);
       if (error != vr::EVRSettingsError::VRSettingsError_None) {
         value = defaultValue;
       }
