@@ -37,6 +37,21 @@ jobs:
     - name: Add MSBuild to PATH
       uses: microsoft/setup-msbuild@v1.0.2
 
+    # The prebuilt minhook/lib/Release/libMinHook.x64.lib was compiled with /GL by a
+    # different MSVC version than the runner's, which fails at link time (C1047).
+    # Rebuild it from source with this runner's compiler, static CRT (/MT) to match.
+    - name: Rebuild MinHook with the runner's compiler
+      shell: pwsh
+      run: |
+        $src = Join-Path $env:RUNNER_TEMP 'minhook'
+        git clone https://github.com/TsudaKageyu/minhook.git $src
+        git -C $src checkout 1e2fe868bfae031db0013b4a51b73bd294ec23d6
+        cmake -S $src -B "$src/build" -A x64 -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cmake --build "$src/build" --config Release
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item "$src/build/Release/minhook.x64.lib" "projects/psvr2_openvr_driver_ex/minhook/lib/Release/libMinHook.x64.lib" -Force
+
     - name: Restore NuGet packages
       working-directory: ${{env.GITHUB_WORKSPACE}}
       run: nuget restore ${{env.SOLUTION_FILE_PATH}}
