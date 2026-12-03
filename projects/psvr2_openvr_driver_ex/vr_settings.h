@@ -31,6 +31,10 @@
 // Upload <SteamVR config dir>/gaze_calibration_blob.bin (made by the experimental
 // toolkit's UnitySetup) to the headset, the same way the experimental driver does.
 #define STEAMVR_SETTINGS_GAZE_UPLOAD_CALIBRATION_BLOB "gazeUploadCalibrationBlob"
+// Blink hold / spike rejection (see GazeStabilizer in gaze_filter.h).
+#define STEAMVR_SETTINGS_GAZE_BLINK_HOLD "gazeBlinkHold"
+#define STEAMVR_SETTINGS_GAZE_BLINK_SETTLE_MS "gazeBlinkSettleMs"
+#define STEAMVR_SETTINGS_GAZE_SPIKE_REJECT_DEG "gazeSpikeRejectDeg"
 
 #define SETTING_GAZE_SOURCE_DEFAULT_VALUE 0
 #define SETTING_GAZE_FILTER_DEFAULT_VALUE false
@@ -39,6 +43,9 @@
 #define SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE 1.0f
 #define SETTING_GAZE_STATS_LOG_DEFAULT_VALUE false
 #define SETTING_GAZE_UPLOAD_CALIBRATION_BLOB_DEFAULT_VALUE true
+#define SETTING_GAZE_BLINK_HOLD_DEFAULT_VALUE true
+#define SETTING_GAZE_BLINK_SETTLE_MS_DEFAULT_VALUE 80.0f
+#define SETTING_GAZE_SPIKE_REJECT_DEG_DEFAULT_VALUE 3.0f
 
 namespace psvr2_toolkit {
 

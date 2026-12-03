@@ -91,14 +91,114 @@ private:
   double m_t = 0.0;
 };
 
+// Sits in front of the One Euro filter and deals with the tracker's large
+// glitches, which a smoothing filter passes through because they look like fast
+// eye movements:
+//  - Blink hold: while either eye blinks or loses tracking, keep reporting the
+//    last good gaze (instead of an invalid gaze, which some foveated renderers
+//    answer by jumping the focus area to the centre), and keep holding for
+//    `settleMs` after the eyes reopen, when the tracker is still unreliable.
+//  - Spike rejection: a sample more than `spikeDeg` away from the current output
+//    is accepted only when the next sample lands close to it (a real saccade
+//    lands and stays; a glitch comes straight back). Accepted jumps snap the
+//    output to the new point instead of sliding there.
+class GazeStabilizer {
+public:
+  enum class Result {
+    Pass,    // Feed `dir` to the smoothing filter as usual.
+    Snap,    // Confirmed large jump: reset the smoothing filter and output `dir`.
+    Hold,    // Output the last good gaze.
+    Invalid  // Nothing good to show (no good gaze yet, or held too long).
+  };
+
+  void Reset() {
+    m_hasGood = false;
+    m_hasCandidate = false;
+    m_unstableSince = -1.0;
+    m_stableSince = -1.0;
+  }
+
+  // Remember the gaze that was actually sent, so holds repeat it.
+  void SetOutput(GazeVec3 output) {
+    m_lastGood = output;
+    m_hasGood = true;
+  }
+
+  Result Process(GazeVec3 dir, bool stable, double timeSec, bool blinkHold, double settleMs, double spikeDeg,
+                 double maxHoldMs) {
+    if (!blinkHold && !stable) {
+      return Result::Invalid; // Original behaviour.
+    }
+
+    if (!stable) {
+      m_hasCandidate = false;
+      m_stableSince = -1.0;
+      if (m_unstableSince < 0.0) m_unstableSince = timeSec;
+      return HoldOrInvalid(timeSec, maxHoldMs);
+    }
+
+    if (blinkHold && m_unstableSince >= 0.0) {
+      // Eyes just reopened: wait for the tracker to settle.
+      if (m_stableSince < 0.0) m_stableSince = timeSec;
+      if ((timeSec - m_stableSince) * 1000.0 < settleMs) {
+        return HoldOrInvalid(timeSec, maxHoldMs);
+      }
+      m_unstableSince = -1.0;
+      m_stableSince = -1.0;
+      if (m_hasGood && spikeDeg > 0.0 && GazeAngleDeg(dir, m_lastGood) > spikeDeg) {
+        return Result::Snap; // Eyes moved during the blink.
+      }
+    }
+
+    if (!m_hasGood) {
+      return Result::Snap;
+    }
+
+    if (spikeDeg > 0.0 && GazeAngleDeg(dir, m_lastGood) > spikeDeg) {
+      if (m_hasCandidate && GazeAngleDeg(dir, m_candidate) < spikeDeg * 0.5) {
+        m_hasCandidate = false;
+        return Result::Snap;
+      }
+      m_candidate = dir;
+      m_hasCandidate = true;
+      return Result::Hold;
+    }
+
+    m_hasCandidate = false;
+    return Result::Pass;
+  }
+
+private:
+  Result HoldOrInvalid(double timeSec, double maxHoldMs) {
+    if (!m_hasGood) return Result::Invalid;
+    if (m_unstableSince >= 0.0 && (timeSec - m_unstableSince) * 1000.0 > maxHoldMs) return Result::Invalid;
+    return Result::Hold;
+  }
+
+  bool m_hasGood = false;
+  GazeVec3 m_lastGood{};
+  bool m_hasCandidate = false;
+  GazeVec3 m_candidate{};
+  double m_unstableSince = -1.0;
+  double m_stableSince = -1.0;
+};
+
 // Collects statistics over a window and formats one log line.
 // "jitter" is the RMS of the angle between consecutive samples: stare at one
 // point while it runs and it is mostly tracker noise.
 class GazeStats {
 public:
+  // Call for every sample the headset marked invalid or blinking (not passed to Add).
+  void NoteUnstable(bool blink) {
+    m_unstable++;
+    if (blink) m_blink++;
+  }
+
   // Returns true and fills `line` when a window of `windowSec` is complete.
-  bool Add(double timeSec, GazeVec3 wearable, GazeVec3 foveated, GazeVec3 output, uint32_t foveatedFrame,
+  // `held` is true when the stabilizer kept the previous output for this sample.
+  bool Add(double timeSec, GazeVec3 wearable, GazeVec3 foveated, GazeVec3 output, uint32_t foveatedFrame, bool held,
            double windowSec, char *line, size_t lineSize) {
+    if (held) m_held++;
     if (m_count == 0) {
       m_start = timeSec;
     } else {
@@ -108,6 +208,8 @@ public:
       m_sumSqWear += w * w;
       m_sumSqFov += f * f;
       m_sumSqOut += o * o;
+      if (w > 2.0) m_rawJumps++;
+      if (o > 2.0) m_outJumps++;
       m_steps++;
       if (foveatedFrame != m_prevFovFrame) m_fovFrames++;
     }
@@ -129,15 +231,18 @@ public:
 
     std::snprintf(line, lineSize,
                   "[GazeStats] %.0f Hz (foveated frames %.0f/s) | jitter RMS deg: wearable %.3f, foveated %.3f, output %.3f | "
+                  "jumps>2deg raw %u, output %u | invalid %u (blink %u), held %u | "
                   "wearable-vs-foveated mean %.3f deg, max %.3f deg\n",
                   m_count / elapsed, m_fovFrames / elapsed, std::sqrt(m_sumSqWear / m_steps), std::sqrt(m_sumSqFov / m_steps),
-                  std::sqrt(m_sumSqOut / m_steps), m_sumDiff / m_count, m_maxDiff);
+                  std::sqrt(m_sumSqOut / m_steps), m_rawJumps, m_outJumps, m_unstable, m_blink, m_held, m_sumDiff / m_count,
+                  m_maxDiff);
 
     *this = GazeStats{};
     return true;
   }
 
 private:
+  uint32_t m_unstable = 0, m_blink = 0, m_held = 0, m_rawJumps = 0, m_outJumps = 0;
   double m_start = 0.0;
   uint32_t m_count = 0;
   uint32_t m_steps = 0;

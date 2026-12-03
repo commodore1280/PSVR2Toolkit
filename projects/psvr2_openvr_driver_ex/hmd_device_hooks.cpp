@@ -150,12 +150,17 @@ namespace psvr2_toolkit {
         float beta = SETTING_GAZE_FILTER_BETA_DEFAULT_VALUE;
         float derivCutoff = SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE;
         bool statsLog = SETTING_GAZE_STATS_LOG_DEFAULT_VALUE;
+        bool blinkHold = SETTING_GAZE_BLINK_HOLD_DEFAULT_VALUE;
+        float blinkSettleMs = SETTING_GAZE_BLINK_SETTLE_MS_DEFAULT_VALUE;
+        float spikeRejectDeg = SETTING_GAZE_SPIKE_REJECT_DEG_DEFAULT_VALUE;
       };
       static GazeSettings settings;
       static int64_t lastSettingsReadUs = INT64_MIN;
       static OneEuroGazeFilter filter;
+      static GazeStabilizer stabilizer;
       static GazeStats stats;
       static uint32_t lastCalibrationId = 0xFFFFFFFF;
+      static Hmd2Vector3 lastOrigin { 0.0f, 0.0f, 0.0f };
 
       if (lastSettingsReadUs == INT64_MIN || wearableUs - lastSettingsReadUs > 1000000 || wearableUs < lastSettingsReadUs) {
         GazeSettings previous = settings;
@@ -165,8 +170,12 @@ namespace psvr2_toolkit {
         settings.beta = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_FILTER_BETA, SETTING_GAZE_FILTER_BETA_DEFAULT_VALUE);
         settings.derivCutoff = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_FILTER_DERIV_CUTOFF, SETTING_GAZE_FILTER_DERIV_CUTOFF_DEFAULT_VALUE);
         settings.statsLog = VRSettings::GetBool(STEAMVR_SETTINGS_GAZE_STATS_LOG, SETTING_GAZE_STATS_LOG_DEFAULT_VALUE);
-        if (previous.source != settings.source || previous.filter != settings.filter) {
+        settings.blinkHold = VRSettings::GetBool(STEAMVR_SETTINGS_GAZE_BLINK_HOLD, SETTING_GAZE_BLINK_HOLD_DEFAULT_VALUE);
+        settings.blinkSettleMs = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_BLINK_SETTLE_MS, SETTING_GAZE_BLINK_SETTLE_MS_DEFAULT_VALUE);
+        settings.spikeRejectDeg = VRSettings::GetFloat(STEAMVR_SETTINGS_GAZE_SPIKE_REJECT_DEG, SETTING_GAZE_SPIKE_REJECT_DEG_DEFAULT_VALUE);
+        if (previous.source != settings.source || previous.filter != settings.filter || previous.blinkHold != settings.blinkHold) {
           filter.Reset();
+          stabilizer.Reset();
         }
         lastSettingsReadUs = wearableUs;
       }
@@ -182,21 +191,62 @@ namespace psvr2_toolkit {
       const GazeVec3 foveatedDir { fd.x, fd.y, fd.z };
 
       const bool useFoveated = settings.source == 1;
-      bool valid = pGazeState->combined.isGazeDirValid;
-      if (useFoveated) {
-        valid = valid && GazeIsUnit(foveatedDir);
+      const GazeVec3 rawDir = useFoveated ? foveatedDir : wearableDir;
+      const double sampleSec = static_cast<double>(useFoveated ? foveatedUs : wearableUs) / 1e6;
+
+      bool rawValid = pGazeState->combined.isGazeDirValid && GazeIsUnit(rawDir);
+
+      // Blinks and half-closed eyes: the combined gaze can still be flagged valid
+      // while one eye is already lost, and those frames are where the big jumps are.
+      const bool blinking = (pGazeState->leftEye.isBlinkValid && pGazeState->leftEye.blink) ||
+                            (pGazeState->rightEye.isBlinkValid && pGazeState->rightEye.blink);
+      const bool eyesTracked = pGazeState->leftEye.isGazeDirValid && pGazeState->rightEye.isGazeDirValid;
+      const bool stable = rawValid && !blinking && eyesTracked;
+
+      GazeStabilizer::Result action =
+          stabilizer.Process(rawDir, settings.blinkHold ? stable : rawValid, sampleSec, settings.blinkHold, settings.blinkSettleMs, settings.spikeRejectDeg, 1000.0);
+
+      bool valid = true;
+      bool held = false;
+      GazeVec3 outDir = rawDir;
+      switch (action) {
+        case GazeStabilizer::Result::Pass:
+          if (settings.filter) {
+            outDir = filter.Filter(rawDir, sampleSec, settings.minCutoff, settings.beta, settings.derivCutoff);
+          }
+          stabilizer.SetOutput(outDir);
+          break;
+        case GazeStabilizer::Result::Snap:
+          filter.Reset();
+          if (settings.filter) {
+            outDir = filter.Filter(rawDir, sampleSec, settings.minCutoff, settings.beta, settings.derivCutoff);
+          }
+          stabilizer.SetOutput(outDir);
+          break;
+        case GazeStabilizer::Result::Hold:
+          held = true;
+          break;
+        case GazeStabilizer::Result::Invalid:
+          valid = false;
+          break;
       }
 
-      GazeVec3 outDir = useFoveated ? foveatedDir : wearableDir;
-      if (valid && settings.filter) {
-        const double sampleSec = static_cast<double>(useFoveated ? foveatedUs : wearableUs) / 1e6;
-        outDir = filter.Filter(outDir, sampleSec, settings.minCutoff, settings.beta, settings.derivCutoff);
+      static GazeVec3 lastOutDir { 0.0, 0.0, 1.0 };
+      if (held) {
+        outDir = lastOutDir;
+      } else if (valid) {
+        lastOutDir = outDir;
       }
 
-      if (valid && settings.statsLog && GazeIsUnit(wearableDir) && GazeIsUnit(foveatedDir)) {
-        char line[512];
-        if (stats.Add(static_cast<double>(wearableUs) / 1e6, wearableDir, foveatedDir, outDir, foveatedFrame, 2.0, line, sizeof(line))) {
-          vr::VRDriverLog()->Log(line);
+      if (settings.statsLog) {
+        if (stable && GazeIsUnit(wearableDir) && GazeIsUnit(foveatedDir)) {
+          char line[640];
+          if (stats.Add(static_cast<double>(wearableUs) / 1e6, wearableDir, foveatedDir, outDir, foveatedFrame, held, 2.0, line,
+                        sizeof(line))) {
+            vr::VRDriverLog()->Log(line);
+          }
+        } else {
+          stats.NoteUnstable(blinking);
         }
       }
 
@@ -204,7 +254,10 @@ namespace psvr2_toolkit {
       eyeTrackingData.bTracked = valid;
       eyeTrackingData.bValid = valid;
 
-      auto& origin = pGazeState->combined.gazeOriginMm;
+      if (pGazeState->combined.isGazeOriginValid && stable) {
+        lastOrigin = pGazeState->combined.gazeOriginMm;
+      }
+      const Hmd2Vector3& origin = (stable || !settings.blinkHold) ? pGazeState->combined.gazeOriginMm : lastOrigin;
 
       eyeTrackingData.vGazeOrigin = vr::HmdVector3_t { -origin.x / 1000.0f, origin.y / 1000.0f, -origin.z / 1000.0f };
       eyeTrackingData.vGazeTarget =
